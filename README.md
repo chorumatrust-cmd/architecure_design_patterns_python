@@ -1,6 +1,6 @@
 # architecure_design_patterns_python
 
-A small calorie app for the architecture and design-patterns labs. One Python file stores activities, workout logs, and a user profile in local JSON files, then asks a public macros service for daily diet targets.
+A small calorie app for the architecture and design-patterns labs. Typed factories and a response builder organize the handlers, while activities, workout logs, and a user profile remain in local JSON files and daily diet targets come from a public macros service.
 
 ## What you can achieve
 
@@ -18,11 +18,19 @@ Together, this is a small activity log that connects what you did with what you 
 
 ## Current architecture
 
-This is the as-is picture. Update it when a refactor moves a responsibility out of `app.py`.
+Handlers validate input and choose construction steps. Record factories create typed request, response, and file-record models; GET `/calories` directs a fresh builder to assemble its response in stages.
 
 ```mermaid
 graph TB
     client[HTTP client]
+    requestLog[decorators/request_log.py]
+    requests["Requests singleton<br/>singleton/requests.py"]
+    records[factories/records.py]
+    calorieBuilder[builders/calories_response.py]
+    data[models/data.py]
+    enums[models/enums.py]
+    lifestyle["LIFESTYLE_ACTIVITY<br/>models/const.py"]
+    activityNames["ACTIVITY_FOR_API<br/>models/const.py"]
 
     subgraph Handlers
         getAct[GET activities]
@@ -56,14 +64,21 @@ graph TB
     getCal -->|reads| logs3[logs.json]
     getCal -->|reads| a4[activities.json]
     postUser -->|writes| user1[user.json]
-    stats -->|reads| requestStats["Requests singleton<br/>singleton/requests.py"]
-    requestLog[decorators/request_log.py] -->|updates| requestStats
     targets -->|reads| user2[user.json]
     targets -->|reads| logs4[logs.json]
     targets -->|reads| a5[activities.json]
-    targets --> bands[LIFESTYLE_ACTIVITY]
-    bands --> names[ACTIVITY_FOR_API]
-    names -->|calls| macros[Macros API]
+
+    Handlers -->|uses| records
+    getCal --> calorieBuilder
+    records -->|creates| data
+    calorieBuilder -->|creates| data
+    data --> enums
+    targets --> lifestyle
+    targets --> activityNames
+    lifestyle --> activityNames
+    activityNames -->|calls| macros[Macros API]
+    stats -->|reads| requests
+    requestLog -->|updates| requests
     requestLog -->|wraps| Handlers
 ```
 
@@ -73,7 +88,7 @@ Ten activities in `data/activities.json` each have calories burned per 60 minute
 
 `data/user.json` holds one profile: age, gender, weight, height, and a goal of `lose`, `maintain`, or `gain`. Saving again replaces that profile.
 
-`GET /targets` sums the calories burned in the requested period and scales that total to a week (a day is multiplied by 7, a month by 7/30). It compares the weekly total with `LIFESTYLE_ACTIVITY` in `app.py` and picks the highest lifestyle whose minimum the user has reached. That level is sent to the public macros calculator, which returns daily calories, protein, carbohydrates, and fat.
+`GET /targets` sums the calories burned in the requested period and scales that total to a week (a day is multiplied by 7, a month by 7/30). It compares the weekly total with `LIFESTYLE_ACTIVITY` in `models/const.py` and picks the highest lifestyle whose minimum the user has reached. That level is sent to the public macros calculator, which returns daily calories, protein, carbohydrates, and fat.
 
 | Lifestyle in this app | Value sent to the calculator |
 |---|---|

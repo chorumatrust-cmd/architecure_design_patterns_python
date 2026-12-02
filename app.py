@@ -1,176 +1,152 @@
 import json
 import urllib.parse
 import urllib.request
+from dataclasses import asdict
 from datetime import datetime, timedelta
 
 from flask import Flask, jsonify, request
+
+from builders.calories_response import CaloriesResponseBuilder
 from decorators.request_log import request_log
+from factories.records import (
+    burned_calories,
+    create_activity_logged,
+    create_activity_record,
+    create_activity_records,
+    create_activity_request,
+    create_activity_response,
+    create_calories_log,
+    create_error,
+    create_log_records,
+    create_log_request,
+    create_log_response,
+    create_log_row,
+    create_macros_query,
+    create_notice_records,
+    create_period_request,
+    create_request_stats_response,
+    create_targets_response,
+    create_user_profile_response,
+    create_user_records,
+    create_user_request,
+    create_weekly_goal_reached,
+)
+from models.const import (
+    ACTIVITY_FOR_API,
+    CAL_PER_HOUR,
+    LIFESTYLE_ACTIVITY,
+    MIN_CAL_PER_WEEK,
+    WEEKLY_GOAL,
+)
+from models.enums import ActivityLevel, Gender, Period
 from singleton.requests import Requests
 
 app = Flask(__name__)
 
-# Weekly calories burned while keeping the same body weight, adults age 19+.
-# min is the oldest age group, max is ages 19-30, daily figure times 7.
-# not active, little activity, active, very active: normal-weight U.S. adults,
-# National Academies of Sciences, Engineering, and Medicine, Dietary Reference
-# Intakes for Energy (2023), Appendix M, Tables M-3 and M-4.
-# moderate: Dietary Guidelines for Americans, 2020-2025, Table A2-2.
-LIFESTYLE_ACTIVITY = {
-    "not active": {
-        "male": {"min_calories_per_week": 13461, "max_calories_per_week": 18151},
-        "female": {"min_calories_per_week": 10955, "max_calories_per_week": 14105},
-    },
-    "little activity": {
-        "male": {"min_calories_per_week": 14791, "max_calories_per_week": 19572},
-        "female": {"min_calories_per_week": 12019, "max_calories_per_week": 15218},
-    },
-    "moderate": {
-        "male": {"min_calories_per_week": 15400, "max_calories_per_week": 19600},
-        "female": {"min_calories_per_week": 12600, "max_calories_per_week": 15400},
-    },
-    "active": {
-        "male": {"min_calories_per_week": 16079, "max_calories_per_week": 20804},
-        "female": {"min_calories_per_week": 12978, "max_calories_per_week": 16170},
-    },
-    "very active": {
-        "male": {"min_calories_per_week": 17745, "max_calories_per_week": 22883},
-        "female": {"min_calories_per_week": 14455, "max_calories_per_week": 17752},
-    },
-}
 
-ACTIVITY_FOR_API = {
-    "not active": "sedentary",
-    "little activity": "lightly_active",
-    "moderate": "moderately_active",
-    "active": "very_active",
-    "very active": "extra_active",
-}
+def _error_response(message, status=400):
+    return jsonify(asdict(create_error(message))), status
 
+
+def _model_response(product, status=200):
+    return jsonify(asdict(product)), status
 
 
 @app.route("/log", methods=["POST"])
 @request_log
 def log_activity():
-    return _log_activity()
-def _log_activity():
     print("got a log request")
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
-        return jsonify({"error": "body must be a json object"}), 400
+        return _error_response("body must be a json object")
 
     activity_type = body.get("type")
     minutes = body.get("minutes")
     if activity_type is None or minutes is None:
-        return jsonify({"error": "type and minutes are required"}), 400
+        return _error_response("type and minutes are required")
 
     try:
         minutes = float(minutes)
     except (TypeError, ValueError):
-        return jsonify({"error": "minutes must be a number"}), 400
+        return _error_response("minutes must be a number")
 
     if minutes <= 0:
-        return jsonify({"error": "minutes must be greater than 0"}), 400
+        return _error_response("minutes must be greater than 0")
 
     if minutes == int(minutes):
         minutes = int(minutes)
 
+    incoming = create_log_request(activity_type, minutes)
+
     activities_file = open("data/activities.json", "r")
-    activities = json.loads(activities_file.read())
+    activity_records = create_activity_records(json.loads(activities_file.read()))
     activities_file.close()
 
-    found = None
-    for row in activities:
-        if row["name"] == activity_type:
-            found = row
-            break
+    activity = next(
+        (row for row in activity_records if row.name == incoming.type), None
+    )
+    if activity is None:
+        return _error_response("unknown activity")
 
-    if found is None:
-        return jsonify({"error": "unknown activity"}), 400
-
-    calories = int(round(found["calories_per_60_min"] * minutes / 60))
+    calories = burned_calories(activity.calories_per_60_min, incoming.minutes)
 
     try:
         logs_file = open("data/logs.json", "r")
-        logs = json.loads(logs_file.read())
+        logs = create_log_records(json.loads(logs_file.read()))
         logs_file.close()
     except Exception as err:
         print("could not read logs", err)
         logs = []
 
-    entry = {
-        "type": activity_type,
-        "minutes": minutes,
-        "logged_at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
-    }
+    now = datetime.now()
+    entry = create_log_row(
+        incoming.type,
+        incoming.minutes,
+        now.strftime("%Y-%m-%dT%H:%M:%S"),
+    )
     logs.append(entry)
 
     out = open("data/logs.json", "w")
-    out.write(json.dumps(logs, indent=2))
+    out.write(json.dumps([asdict(row) for row in logs], indent=2))
     out.close()
 
     print("saved", entry, "burned", calories)
 
-    week_start = datetime.now() - timedelta(days=7)
+    week_start = now - timedelta(days=7)
     week_total = 0
     for item in logs:
-        when = datetime.strptime(item["logged_at"], "%Y-%m-%dT%H:%M:%S")
-        if when < week_start or when > datetime.now():
+        when = datetime.strptime(item.logged_at, "%Y-%m-%dT%H:%M:%S")
+        if when < week_start or when > now:
             continue
-        activities_file = open("data/activities.json", "r")
-        catalog = json.loads(activities_file.read())
-        activities_file.close()
-        per_hour = None
-        for row in catalog:
-            if row["name"] == item["type"]:
-                per_hour = row["calories_per_60_min"]
-                break
-        if per_hour is None:
+        matched_activity = next(
+            (row for row in activity_records if row.name == item.type), None
+        )
+        if matched_activity is None:
             continue
-        week_total = week_total + int(round(per_hour * float(item["minutes"]) / 60))
+        week_total += burned_calories(
+            matched_activity.calories_per_60_min, float(item.minutes)
+        )
 
     try:
         notices_file = open("data/notices.json", "r")
-        notices = json.loads(notices_file.read())
+        notices = create_notice_records(json.loads(notices_file.read()))
         notices_file.close()
     except Exception as err:
         print("could not read notices", err)
         notices = []
 
     notices.append(
-        {
-            "event": "activity_logged",
-            "type": entry["type"],
-            "minutes": entry["minutes"],
-            "calories": calories,
-            "at": entry["logged_at"],
-        }
+        create_activity_logged(entry.type, entry.minutes, calories, entry.logged_at)
     )
-    if week_total >= 500:
-        notices.append(
-            {
-                "event": "weekly_goal_reached",
-                "calories": week_total,
-                "goal": 500,
-                "at": entry["logged_at"],
-            }
-        )
+    if week_total >= WEEKLY_GOAL:
+        notices.append(create_weekly_goal_reached(week_total, entry.logged_at))
         print("weekly goal reached", week_total)
 
     notices_out = open("data/notices.json", "w")
-    notices_out.write(json.dumps(notices, indent=2))
+    notices_out.write(json.dumps([asdict(row) for row in notices], indent=2))
     notices_out.close()
 
-    return jsonify(
-        {
-            "type": entry["type"],
-            "minutes": entry["minutes"],
-            "calories": calories,
-            "logged_at": entry["logged_at"],
-            "weekly_calories": week_total,
-            "weekly_goal": 500,
-            "goal_reached": week_total >= 500,
-        }
-    ), 201
+    return _model_response(create_log_response(entry, calories, week_total), 201)
 
 
 @app.route("/log/undo", methods=["POST"])
@@ -179,176 +155,161 @@ def undo_log():
     print("undo last log")
     try:
         logs_file = open("data/logs.json", "r")
-        logs = json.loads(logs_file.read())
+        logs = create_log_records(json.loads(logs_file.read()))
         logs_file.close()
     except Exception as err:
         print("could not read logs", err)
         logs = []
     if len(logs) == 0:
-        return jsonify({"error": "nothing to undo"}), 400
+        return _error_response("nothing to undo")
     removed = logs.pop()
     out = open("data/logs.json", "w")
-    out.write(json.dumps(logs, indent=2))
+    out.write(json.dumps([asdict(row) for row in logs], indent=2))
     out.close()
     print("undid", removed)
-    return jsonify(removed), 200
+    return _model_response(removed)
+
+
 @app.route("/notices", methods=["GET"])
 @request_log
 def list_notices():
     print("got a notices request")
     try:
         notices_file = open("data/notices.json", "r")
-        notices = json.loads(notices_file.read())
+        notices = create_notice_records(json.loads(notices_file.read()))
         notices_file.close()
     except Exception as err:
         print("could not read notices", err)
         notices = []
-    return jsonify(notices)
+    return jsonify([asdict(row) for row in notices])
+
+
 @app.route("/stats", methods=["GET"])
 @request_log
 def stats():
     print("got a stats request")
     requests = Requests.get_instance()
-    return jsonify(
-        {
-            "count": requests.count,
-            "last_path": requests.last_path,
-            "last_seconds": requests.last_seconds,
-        }
+    response = create_request_stats_response(
+        requests.count, requests.last_path, requests.last_seconds
     )
+    return _model_response(response)
+
+
 @app.route("/activities", methods=["GET"])
 @request_log
 def list_activities():
     print("got an activities list request")
     activities_file = open("data/activities.json", "r")
-    activities = json.loads(activities_file.read())
+    activities = create_activity_records(json.loads(activities_file.read()))
     activities_file.close()
-    return jsonify(activities)
+    responses = [create_activity_response(row) for row in activities]
+    return jsonify([asdict(row) for row in responses])
+
+
 @app.route("/activities", methods=["POST"])
 @request_log
 def add_activity():
-    return _add_activity()
-def _add_activity():
     print("got an add activity request")
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
-        return jsonify({"error": "body must be a json object"}), 400
+        return _error_response("body must be a json object")
 
     name = body.get("name")
-    calories_per_60_min = body.get("calories_per_60_min")
+    calories_per_60_min = body.get(CAL_PER_HOUR)
     if name is None or calories_per_60_min is None:
-        return jsonify({"error": "name and calories_per_60_min are required"}), 400
+        return _error_response("name and calories_per_60_min are required")
 
     if not isinstance(name, str) or name.strip() == "":
-        return jsonify({"error": "name must be a non-empty string"}), 400
+        return _error_response("name must be a non-empty string")
 
     name = name.strip()
 
     try:
         calories_per_60_min = float(calories_per_60_min)
     except (TypeError, ValueError):
-        return jsonify({"error": "calories_per_60_min must be a number"}), 400
+        return _error_response("calories_per_60_min must be a number")
 
     if calories_per_60_min <= 0:
-        return jsonify({"error": "calories_per_60_min must be greater than 0"}), 400
+        return _error_response("calories_per_60_min must be greater than 0")
 
     if calories_per_60_min == int(calories_per_60_min):
         calories_per_60_min = int(calories_per_60_min)
 
+    incoming = create_activity_request(name, calories_per_60_min)
+
     activities_file = open("data/activities.json", "r")
-    activities = json.loads(activities_file.read())
+    activities = create_activity_records(json.loads(activities_file.read()))
     activities_file.close()
 
-    for row in activities:
-        if row["name"] == name:
-            return jsonify({"error": "activity already exists"}), 400
+    if any(row.name == incoming.name for row in activities):
+        return _error_response("activity already exists")
 
-    entry = {"name": name, "calories_per_60_min": calories_per_60_min}
+    entry = create_activity_record(incoming.name, incoming.calories_per_60_min)
     activities.append(entry)
 
     out = open("data/activities.json", "w")
-    out.write(json.dumps(activities, indent=2))
+    out.write(json.dumps([asdict(row) for row in activities], indent=2))
     out.close()
 
-    print("saved activity", entry)
-    return jsonify(entry), 201
+    print("saved activity", asdict(entry))
+    return _model_response(create_activity_response(entry), 201)
 
 
 @app.route("/calories", methods=["GET"])
 @request_log
 def calories():
-    return _calories()
-def _calories():
     print("got a calories request", request.args)
-    period = request.args.get("period")
-    now = datetime.now()
+    try:
+        incoming = create_period_request(request.args.get("period"))
+    except (TypeError, ValueError):
+        return _error_response("period must be day, week or month")
 
-    if period == "day":
+    now = datetime.now()
+    if incoming.period == Period.DAY:
         start = now - timedelta(days=1)
-    elif period == "week":
+    elif incoming.period == Period.WEEK:
         start = now - timedelta(days=7)
-    elif period == "month":
-        start = now - timedelta(days=30)
     else:
-        return jsonify({"error": "period must be day, week or month"}), 400
+        start = now - timedelta(days=30)
 
     try:
         logs_file = open("data/logs.json", "r")
-        logs = json.loads(logs_file.read())
+        logs = create_log_records(json.loads(logs_file.read()))
         logs_file.close()
     except Exception as err:
         print("could not read logs", err)
         logs = []
 
+    activities_file = open("data/activities.json", "r")
+    activities = create_activity_records(json.loads(activities_file.read()))
+    activities_file.close()
+
     total = 0
     matched = []
     for item in logs:
-        when = datetime.strptime(item["logged_at"], "%Y-%m-%dT%H:%M:%S")
+        when = datetime.strptime(item.logged_at, "%Y-%m-%dT%H:%M:%S")
         if when < start or when > now:
             continue
 
-        activities_file = open("data/activities.json", "r")
-        activities = json.loads(activities_file.read())
-        activities_file.close()
-
-        per_hour = None
-        for row in activities:
-            if row["name"] == item["type"]:
-                per_hour = row["calories_per_60_min"]
-                break
-
-        if per_hour is None:
-            print("skipping unknown activity", item["type"])
+        activity = next((row for row in activities if row.name == item.type), None)
+        if activity is None:
+            print("skipping unknown activity", item.type)
             continue
 
-        burned = int(round(per_hour * float(item["minutes"]) / 60))
-        total = total + burned
-        matched.append(
-            {
-                "type": item["type"],
-                "minutes": item["minutes"],
-                "logged_at": item["logged_at"],
-                "calories": burned,
-            }
-        )
+        burned = burned_calories(activity.calories_per_60_min, float(item.minutes))
+        total += burned
+        matched.append(create_calories_log(item, burned))
 
-    return jsonify(
-        {
-            "period": period,
-            "from": start.strftime("%Y-%m-%dT%H:%M:%S"),
-            "to": now.strftime("%Y-%m-%dT%H:%M:%S"),
-            "total_calories": total,
-            "count": len(matched),
-            "logs": matched,
-        }
-    )
+    builder = CaloriesResponseBuilder()
+    builder.set_window(incoming.period, start, now)
+    builder.add_totals(total, len(matched))
+    builder.add_logs(matched)
+    return jsonify(builder.get_result().to_dict())
 
 
 @app.route("/user", methods=["POST"])
 @request_log
 def save_user():
-    return _save_user()
-def _save_user():
     print("got a save user request", request.args)
     age = request.args.get("age")
     gender = request.args.get("gender")
@@ -363,21 +324,19 @@ def _save_user():
         or height_cm is None
         or goal is None
     ):
-        return jsonify(
-            {"error": "age, gender, weight_kg, height_cm and goal are required"}
-        ), 400
+        return _error_response(
+            "age, gender, weight_kg, height_cm and goal are required"
+        )
 
     try:
         age = float(age)
         weight_kg = float(weight_kg)
         height_cm = float(height_cm)
     except (TypeError, ValueError):
-        return jsonify({"error": "age, weight_kg and height_cm must be numbers"}), 400
+        return _error_response("age, weight_kg and height_cm must be numbers")
 
     if age <= 0 or weight_kg <= 0 or height_cm <= 0:
-        return jsonify(
-            {"error": "age, weight_kg and height_cm must be greater than 0"}
-        ), 400
+        return _error_response("age, weight_kg and height_cm must be greater than 0")
 
     if age == int(age):
         age = int(age)
@@ -387,123 +346,104 @@ def _save_user():
         height_cm = int(height_cm)
 
     gender = gender.strip().lower()
-    if gender not in ("male", "female"):
-        return jsonify({"error": "gender must be male or female"}), 400
+    if gender not in (Gender.MALE.value, Gender.FEMALE.value):
+        return _error_response("gender must be male or female")
 
     goal = goal.strip().lower()
     if goal not in ("lose", "maintain", "gain"):
-        return jsonify({"error": "goal must be lose, maintain or gain"}), 400
+        return _error_response("goal must be lose, maintain or gain")
 
-    saved = {
-        "age": age,
-        "gender": gender,
-        "weight_kg": weight_kg,
-        "height_cm": height_cm,
-        "goal": goal,
-    }
+    incoming = create_user_request(age, gender, weight_kg, height_cm, goal)
+    user_record = create_user_records(incoming)[0]
 
     out = open("data/user.json", "w")
-    out.write(json.dumps(saved, indent=2))
+    out.write(json.dumps(asdict(user_record), indent=2))
     out.close()
 
-    print("saved user", saved)
-    return jsonify(saved), 200
+    print("saved user", user_record)
+    return _model_response(create_user_profile_response(incoming))
 
 
 @app.route("/targets", methods=["GET"])
 @request_log
 def daily_targets():
-    return _daily_targets()
-def _daily_targets():
     print("got a targets request", request.args)
-    period = request.args.get("period")
-    now = datetime.now()
+    try:
+        incoming = create_period_request(request.args.get("period"))
+    except (TypeError, ValueError):
+        return _error_response("period must be day, week or month")
 
-    if period == "day":
+    now = datetime.now()
+    if incoming.period == Period.DAY:
         start = now - timedelta(days=1)
-    elif period == "week":
+    elif incoming.period == Period.WEEK:
         start = now - timedelta(days=7)
-    elif period == "month":
-        start = now - timedelta(days=30)
     else:
-        return jsonify({"error": "period must be day, week or month"}), 400
+        start = now - timedelta(days=30)
 
     try:
         user_file = open("data/user.json", "r")
-        user = json.loads(user_file.read())
+        user_data = json.loads(user_file.read())
         user_file.close()
     except Exception as err:
         print("could not read user", err)
-        return jsonify({"error": "user is not saved"}), 400
+        return _error_response("user is not saved")
 
     if (
-        "age" not in user
-        or "gender" not in user
-        or "weight_kg" not in user
-        or "height_cm" not in user
-        or "goal" not in user
+        "age" not in user_data
+        or "gender" not in user_data
+        or "weight_kg" not in user_data
+        or "height_cm" not in user_data
+        or "goal" not in user_data
     ):
-        return jsonify({"error": "saved user is missing details"}), 400
+        return _error_response("saved user is missing details")
 
-    gender = user["gender"]
-    if gender not in ("male", "female"):
-        return jsonify({"error": "saved user gender is not supported"}), 400
+    if user_data["gender"] not in (Gender.MALE.value, Gender.FEMALE.value):
+        return _error_response("saved user gender is not supported")
+
+    user = create_user_records(user_data)[0]
 
     try:
         logs_file = open("data/logs.json", "r")
-        logs = json.loads(logs_file.read())
+        logs = create_log_records(json.loads(logs_file.read()))
         logs_file.close()
     except Exception as err:
         print("could not read logs", err)
         logs = []
 
+    activities_file = open("data/activities.json", "r")
+    activities = create_activity_records(json.loads(activities_file.read()))
+    activities_file.close()
+
     total = 0
     for item in logs:
-        when = datetime.strptime(item["logged_at"], "%Y-%m-%dT%H:%M:%S")
+        when = datetime.strptime(item.logged_at, "%Y-%m-%dT%H:%M:%S")
         if when < start or when > now:
             continue
 
-        activities_file = open("data/activities.json", "r")
-        activities = json.loads(activities_file.read())
-        activities_file.close()
-
-        per_hour = None
-        for row in activities:
-            if row["name"] == item["type"]:
-                per_hour = row["calories_per_60_min"]
-                break
-
-        if per_hour is None:
-            print("skipping unknown activity", item["type"])
+        activity = next((row for row in activities if row.name == item.type), None)
+        if activity is None:
+            print("skipping unknown activity", item.type)
             continue
 
-        burned = int(round(per_hour * float(item["minutes"]) / 60))
-        total = total + burned
+        total += burned_calories(activity.calories_per_60_min, float(item.minutes))
 
-    if period == "day":
+    if incoming.period == Period.DAY:
         weekly_calories = total * 7
-    elif period == "week":
+    elif incoming.period == Period.WEEK:
         weekly_calories = total
     else:
         weekly_calories = int(round(total * 7 / 30))
 
-    level = "not active"
-    for name in ("not active", "little activity", "moderate", "active", "very active"):
-        band = LIFESTYLE_ACTIVITY[name][gender]
-        if weekly_calories >= band["min_calories_per_week"]:
-            level = name
+    activity_level = ActivityLevel.NOT_ACTIVE
+    for level in ActivityLevel:
+        band = LIFESTYLE_ACTIVITY[level][user.gender]
+        if weekly_calories >= band[MIN_CAL_PER_WEEK]:
+            activity_level = level
 
-    api_activity = ACTIVITY_FOR_API[level]
-    query = urllib.parse.urlencode(
-        {
-            "age": user["age"],
-            "gender": gender,
-            "weight_kg": user["weight_kg"],
-            "height_cm": user["height_cm"],
-            "activity": api_activity,
-            "goal": user["goal"],
-        }
-    )
+    api_activity = ACTIVITY_FOR_API[activity_level]
+    macros_query = create_macros_query(user, api_activity)
+    query = urllib.parse.urlencode(asdict(macros_query))
     url = "https://calorieapiadmin.com/api/v1/public/calc/macros?" + query
     print("calling", url)
 
@@ -516,20 +456,19 @@ def _daily_targets():
         remote.close()
     except Exception as err:
         print("macros api failed", err)
-        return jsonify({"error": "could not load daily targets"}), 502
+        return _error_response("could not load daily targets", 502)
 
-    return jsonify(
-        {
-            "period": period,
-            "calories_burned": total,
-            "weekly_calories": weekly_calories,
-            "activity_level": level,
-            "activity": api_activity,
-            "daily_targets": payload.get("daily_targets"),
-            "bmr": payload.get("bmr"),
-            "tdee": payload.get("tdee"),
-        }
+    response = create_targets_response(
+        incoming.period,
+        total,
+        weekly_calories,
+        activity_level.value.replace("_", " "),
+        api_activity,
+        payload.get("daily_targets"),
+        payload.get("bmr"),
+        payload.get("tdee"),
     )
+    return _model_response(response)
 
 
 if __name__ == "__main__":

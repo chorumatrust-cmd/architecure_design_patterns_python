@@ -7,7 +7,6 @@ from models.data import (
     ActivityRequest,
     ActivityResponse,
     CaloriesLog,
-    CaloriesResponse,
     ErrorResponse,
     LogRequest,
     LogResponse,
@@ -102,7 +101,17 @@ def create_notice_records(rows: list[dict[str, Any]]) -> list[NoticeRecord]:
     return records
 
 
-def create_user_records(user: dict[str, Any]) -> list[UserRecord]:
+def create_user_records(user: Union[dict[str, Any], UserRequest]) -> list[UserRecord]:
+    if isinstance(user, UserRequest):
+        return [
+            UserRecord(
+                age=user.age,
+                gender=user.gender,
+                weight_kg=user.weight_kg,
+                height_cm=user.height_cm,
+                goal=user.goal,
+            )
+        ]
     return [
         UserRecord(
             age=user["age"],
@@ -161,23 +170,6 @@ def create_calories_log(log_row: LogRow, calories: int) -> CaloriesLog:
         minutes=log_row.minutes,
         logged_at=log_row.logged_at,
         calories=calories,
-    )
-
-
-def create_calories_response(
-    period: Period,
-    window_from: str,
-    to: str,
-    total_calories: int,
-    logs: list[CaloriesLog],
-) -> CaloriesResponse:
-    return CaloriesResponse(
-        period=period,
-        window_from=window_from,
-        to=to,
-        total_calories=total_calories,
-        count=len(logs),
-        logs=logs,
     )
 
 

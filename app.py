@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 
 from flask import Flask, jsonify, request
 
+from builders.calories_response import CaloriesResponseBuilder
 from decorators.request_log import request_log
 from factories.records import (
     burned_calories,
@@ -15,7 +16,6 @@ from factories.records import (
     create_activity_request,
     create_activity_response,
     create_calories_log,
-    create_calories_response,
     create_error,
     create_log_records,
     create_log_request,
@@ -110,7 +110,7 @@ def log_activity():
     out.write(json.dumps([asdict(row) for row in logs], indent=2))
     out.close()
 
-    print("saved", asdict(entry), "burned", calories)
+    print("saved", entry, "burned", calories)
 
     week_start = now - timedelta(days=7)
     week_total = 0
@@ -166,7 +166,7 @@ def undo_log():
     out = open("data/logs.json", "w")
     out.write(json.dumps([asdict(row) for row in logs], indent=2))
     out.close()
-    print("undid", asdict(removed))
+    print("undid", removed)
     return _model_response(removed)
 
 
@@ -300,14 +300,11 @@ def calories():
         total += burned
         matched.append(create_calories_log(item, burned))
 
-    response = create_calories_response(
-        incoming.period,
-        start.strftime("%Y-%m-%dT%H:%M:%S"),
-        now.strftime("%Y-%m-%dT%H:%M:%S"),
-        total,
-        matched,
-    )
-    return jsonify(response.to_dict())
+    builder = CaloriesResponseBuilder()
+    builder.set_window(incoming.period, start, now)
+    builder.add_totals(total, len(matched))
+    builder.add_logs(matched)
+    return jsonify(builder.get_result().to_dict())
 
 
 @app.route("/user", methods=["POST"])
@@ -357,13 +354,13 @@ def save_user():
         return _error_response("goal must be lose, maintain or gain")
 
     incoming = create_user_request(age, gender, weight_kg, height_cm, goal)
-    user_record = create_user_records(asdict(incoming))[0]
+    user_record = create_user_records(incoming)[0]
 
     out = open("data/user.json", "w")
     out.write(json.dumps(asdict(user_record), indent=2))
     out.close()
 
-    print("saved user", asdict(user_record))
+    print("saved user", user_record)
     return _model_response(create_user_profile_response(incoming))
 
 
